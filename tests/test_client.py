@@ -1340,3 +1340,123 @@ class TestLargeDownload:
         finally:
             mqttc.loop_stop()
             fake_broker.finish()
+
+
+@pytest.mark.parametrize("proto_ver", list(MQTTProtocolVersion))
+@pytest.mark.parametrize("callback_version", list(CallbackAPIVersion))
+@pytest.mark.parametrize("reply", [False, True])
+def test_keepalive_disconnect_once(proto_ver, callback_version, reply, fake_broker, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(client, "time_func", lambda: now)
+    mqttc = client.Client(callback_version, "keepalive-once", protocol=proto_ver,
+                         transport=fake_broker.transport)
+    disconnects = []
+
+    def on_disconnect(mqttc, userdata, *args):
+        disconnects.append(args)
+
+    mqttc.on_disconnect = on_disconnect
+    try:
+        mqttc.connect("localhost", fake_broker.port, keepalive=10)
+        fake_broker.start()
+        fake_broker.expect_packet("connect", paho_test.gen_connect(
+            "keepalive-once", keepalive=10, proto_ver=proto_ver))
+        fake_broker.send_packet(paho_test.gen_connack(rc=0, proto_ver=proto_ver))
+        assert mqttc.loop_read() == MQTTErrorCode.MQTT_ERR_SUCCESS
+        assert mqttc.is_connected()
+
+        now += 10
+        assert mqttc.loop_misc() == MQTTErrorCode.MQTT_ERR_SUCCESS
+        fake_broker.expect_packet("pingreq", paho_test.gen_pingreq())
+        assert disconnects == []
+        if reply:
+            fake_broker.send_packet(paho_test.gen_pingresp())
+            assert mqttc.loop_read() == MQTTErrorCode.MQTT_ERR_SUCCESS
+
+        now += 10
+        rc = mqttc.loop_misc()
+        if reply:
+            assert rc == MQTTErrorCode.MQTT_ERR_SUCCESS
+            assert mqttc.is_connected()
+            assert disconnects == []
+            fake_broker.expect_packet("next pingreq", paho_test.gen_pingreq())
+        else:
+            assert len(disconnects) == 1
+            assert rc == MQTTErrorCode.MQTT_ERR_CONN_LOST
+            assert not mqttc.is_connected()
+            if callback_version == CallbackAPIVersion.VERSION1:
+                assert disconnects[0][0] == MQTTErrorCode.MQTT_ERR_KEEPALIVE
+            else:
+                assert disconnects[0][-2] == ReasonCode(PacketTypes.DISCONNECT, "Keep alive timeout")
+            assert mqttc.loop_misc() == MQTTErrorCode.MQTT_ERR_NO_CONN
+            assert len(disconnects) == 1
+    finally:
+        mqttc.disconnect()
+
+
+@pytest.mark.parametrize("callback_version", list(CallbackAPIVersion))
+def test_keepalive_disconnect_once_and_reconnect(callback_version, fake_broker):
+    mqttc = client.Client(callback_version, "keepalive-reconnect", transport=fake_broker.transport)
+    disconnects = []
+    reconnected = threading.Event()
+    connections = 0
+
+    def on_connect(mqttc, userdata, flags, rc, properties=None):
+        nonlocal connections
+        connections += 1
+        if connections == 2:
+            reconnected.set()
+
+    def on_disconnect(mqttc, userdata, *args):
+        disconnects.append(args)
+
+    mqttc.on_connect = on_connect
+    mqttc.on_disconnect = on_disconnect
+    mqttc.connect("localhost", fake_broker.port, keepalive=1)
+    mqttc.loop_start()
+    try:
+        fake_broker.start()
+        connect_packet = paho_test.gen_connect("keepalive-reconnect", keepalive=1)
+        fake_broker.expect_packet("connect", connect_packet)
+        fake_broker.send_packet(paho_test.gen_connack(rc=0))
+        fake_broker.expect_packet("pingreq", paho_test.gen_pingreq())
+        # Withhold PINGRESP, leaving the client to detect the timeout itself.
+        assert fake_broker.receive_packet(1) == b""
+        fake_broker._conn.close()
+        fake_broker.start()
+        fake_broker.expect_packet("reconnect", connect_packet)
+        fake_broker.send_packet(paho_test.gen_connack(rc=0))
+        assert reconnected.wait(timeout=5)
+        assert len(disconnects) == 1
+        assert mqttc.is_connected()
+    finally:
+        mqttc.disconnect()
+        mqttc.loop_stop()
+
+
+def test_keepalive_ping_error_stops_misc(fake_broker, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(client, "time_func", lambda: now)
+    mqttc = client.Client(CallbackAPIVersion.VERSION2, "ping-error", transport=fake_broker.transport)
+    disconnects = []
+    mqttc.on_disconnect = lambda *args: disconnects.append(args)
+
+    def fail_ping():
+        raise OSError("send failed")
+
+    try:
+        mqttc.connect("localhost", fake_broker.port, keepalive=10)
+        fake_broker.start()
+        fake_broker.expect_packet("connect", paho_test.gen_connect("ping-error", keepalive=10))
+        fake_broker.send_packet(paho_test.gen_connack(rc=0))
+        assert mqttc.loop_read() == MQTTErrorCode.MQTT_ERR_SUCCESS
+        assert mqttc.is_connected()
+        monkeypatch.setattr(mqttc, "_send_pingreq", fail_ping)
+        now += 10
+        assert mqttc.loop_misc() == MQTTErrorCode.MQTT_ERR_CONN_LOST
+        assert len(disconnects) == 1
+        assert not mqttc.is_connected()
+        assert mqttc.loop_misc() == MQTTErrorCode.MQTT_ERR_NO_CONN
+        assert len(disconnects) == 1
+    finally:
+        mqttc.disconnect()

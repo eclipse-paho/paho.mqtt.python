@@ -2148,7 +2148,9 @@ class Client:
             return MQTTErrorCode.MQTT_ERR_NO_CONN
 
         now = time_func()
-        self._check_keepalive()
+        rc = self._check_keepalive()
+        if rc != MQTTErrorCode.MQTT_ERR_SUCCESS:
+            return rc
 
         if self._ping_t > 0 and now - self._ping_t >= self._keepalive:
             # client->ping_t != 0 means we are waiting for a pingresp.
@@ -3268,9 +3270,9 @@ class Client:
             level_std = LOGGING_LEVEL[level]
             self._logger.log(level_std, fmt, *args)
 
-    def _check_keepalive(self) -> None:
+    def _check_keepalive(self) -> MQTTErrorCode:
         if self._keepalive == 0:
-            return
+            return MQTTErrorCode.MQTT_ERR_SUCCESS
 
         now = time_func()
 
@@ -3285,10 +3287,12 @@ class Client:
                         self._send_pingreq()
                 except Exception:  # noqa: BLE001
                     self._sock_close()
+                    self._state = _ConnectionState.MQTT_CS_CONNECTION_LOST
                     self._do_on_disconnect(
                         packet_from_broker=False,
                         v1_rc=MQTTErrorCode.MQTT_ERR_CONN_LOST,
                     )
+                    return MQTTErrorCode.MQTT_ERR_CONN_LOST
                 else:
                     with self._msgtime_mutex:
                         self._last_msg_out = now
@@ -3300,12 +3304,16 @@ class Client:
                     self._state = _ConnectionState.MQTT_CS_DISCONNECTED
                     rc = MQTTErrorCode.MQTT_ERR_SUCCESS
                 else:
+                    self._state = _ConnectionState.MQTT_CS_CONNECTION_LOST
                     rc = MQTTErrorCode.MQTT_ERR_KEEPALIVE
 
                 self._do_on_disconnect(
                     packet_from_broker=False,
                     v1_rc=rc,
                 )
+                return MQTTErrorCode.MQTT_ERR_CONN_LOST
+
+        return MQTTErrorCode.MQTT_ERR_SUCCESS
 
     def _mid_generate(self) -> int:
         with self._mid_generate_mutex:
