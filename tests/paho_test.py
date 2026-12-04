@@ -448,3 +448,26 @@ def get_test_server_port() -> int:
     Get the port number for the test server.
     """
     return int(os.environ['PAHO_SERVER_PORT'])
+
+
+# select() on Unix takes only descriptors below this value.
+FD_SETSIZE = 1024
+
+
+def occupy_descriptors_below_select_limit() -> None:
+    """
+    Open descriptors until all below FD_SETSIZE are taken.
+
+    The next socket of the process then gets a descriptor that select() cannot
+    take. The descriptors stay open until the process exits. Unix only.
+    """
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = 2 * FD_SETSIZE
+    if soft < wanted:
+        if hard != resource.RLIM_INFINITY:
+            wanted = min(wanted, hard)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    while os.open(os.devnull, os.O_RDONLY) < FD_SETSIZE - 1:
+        pass
