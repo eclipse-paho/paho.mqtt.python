@@ -25,7 +25,7 @@ import hashlib
 import logging
 import os
 import platform
-import select
+import selectors
 import socket
 import string
 import struct
@@ -432,6 +432,31 @@ def _socketpair_compat() -> tuple[socket.socket, socket.socket]:
     sock2.setblocking(False)
     listensock.close()
     return (sock1, sock2)
+
+
+def _select_sockets(
+    rlist: list[SocketLike], wlist: list[SocketLike], timeout: float
+) -> tuple[list[SocketLike], list[SocketLike]]:
+    """Like select.select(rlist, wlist, [], timeout), for a wlist that is a subset of rlist.
+
+    select() on Unix fails for a descriptor >= FD_SETSIZE (1024). poll() has no
+    such limit and, unlike epoll or kqueue, needs no descriptor of its own for a
+    selector made on each call. Windows has no poll(), and its select() limits
+    the number of sockets, not their descriptor values.
+    """
+    selector_class = getattr(selectors, "PollSelector", selectors.SelectSelector)
+    with selector_class() as selector:
+        for sock in rlist:
+            events = selectors.EVENT_READ
+            if sock in wlist:
+                events |= selectors.EVENT_WRITE
+            selector.register(sock, events)
+        ready = selector.select(timeout)
+    return (
+        [cast("SocketLike", key.fileobj) for key, events in ready if events & selectors.EVENT_READ],
+        [cast("SocketLike", key.fileobj) for key, events in ready if events & selectors.EVENT_WRITE],
+    )
+
 
 @overload
 def _force_bytes(s: str) -> bytes: ...
@@ -1602,8 +1627,8 @@ class Client:
         no longer recommended.
 
         This function must be called regularly to ensure communication with the
-        broker is carried out. It calls select() on the network socket to wait
-        for network events. If incoming data is present it will then be
+        broker is carried out. It waits on the network socket (with poll(), or
+        select() on Windows) for network events. If incoming data is present it will then be
         processed. Outgoing commands, from e.g. `publish()`, are normally sent
         immediately that their function is called, but this is not always
         possible. loop() will also attempt to send any remaining outgoing
@@ -1629,9 +1654,8 @@ class Client:
             raise ValueError('Invalid timeout.')
 
 
-        # Tell mypy 2.2.0 self._sock is not None,
-        # avoiding: error: Value of type variable "_R" of "select" cannot be "SocketLike | None"  [type-var]
-        # (and for "_W") in select.select(rlist, wlist, [], timeout) below.
+        # Tell mypy self._sock is not None in the rlist and wlist of
+        # _select_sockets() below.
         if self._sock is None:
             msg=(
                 f"Client is not connected. Socket: {self._sock!r}). "
@@ -1652,11 +1676,11 @@ class Client:
         if hasattr(self._sock, 'pending'):
             pending_bytes = self._sock.pending()  # type: ignore[union-attr]
 
-        # if bytes are pending do not wait in select
+        # if bytes are pending do not wait for network events
         if pending_bytes > 0:
             timeout = 0.0
 
-        # sockpairR is used to break out of select() before the timeout, on a
+        # sockpairR is used to stop the wait before the timeout, on a
         # call to publish() etc.
         if self._sockpairR is None:
             rlist = [self._sock]
@@ -1664,20 +1688,15 @@ class Client:
             rlist = [self._sock, self._sockpairR]
 
         try:
-            socklist = select.select(rlist, wlist, [], timeout)
-        except TypeError:
-            # Socket isn't correct type, in likelihood connection is lost
+            socklist = _select_sockets(rlist, wlist, timeout)
+        except ValueError:
+            # The selector rejects a socket that is closed (its fileno() is -1)
+            # or is not a socket. In all likelihood the connection is lost
             # ... or we called disconnect(). In that case the socket will
             # be closed but some loop (like loop_forever) will continue to
             # call _loop(). We still want to break that loop by returning an
             # rc != MQTT_ERR_SUCCESS and we don't want state to change from
             # mqtt_cs_disconnecting.
-            if self._state not in (_ConnectionState.MQTT_CS_DISCONNECTING, _ConnectionState.MQTT_CS_DISCONNECTED):
-                self._state = _ConnectionState.MQTT_CS_CONNECTION_LOST
-            return MQTTErrorCode.MQTT_ERR_CONN_LOST
-        except ValueError:
-            # Can occur if we just reconnected but rlist/wlist contain a -1 for
-            # some reason.
             if self._state not in (_ConnectionState.MQTT_CS_DISCONNECTING, _ConnectionState.MQTT_CS_DISCONNECTED):
                 self._state = _ConnectionState.MQTT_CS_CONNECTION_LOST
             return MQTTErrorCode.MQTT_ERR_CONN_LOST
