@@ -1340,3 +1340,29 @@ class TestLargeDownload:
         finally:
             mqttc.loop_stop()
             fake_broker.finish()
+
+
+class TestLoopStopSockpair:
+    """loop_stop() must release the socketpair created by loop_start() (#627)"""
+
+    def test_loop_stop_closes_sockpair(self) -> None:
+        mqttc = client.Client(CallbackAPIVersion.VERSION2, "test_loop_stop_closes_sockpair")
+
+        for _ in range(2):
+            assert mqttc.loop_start() == MQTTErrorCode.MQTT_ERR_SUCCESS
+            sockpair = (mqttc._sockpairR, mqttc._sockpairW)
+            assert None not in sockpair
+
+            assert mqttc.loop_stop() == MQTTErrorCode.MQTT_ERR_SUCCESS
+            assert mqttc._sockpairR is None
+            assert mqttc._sockpairW is None
+            assert all(s.fileno() == -1 for s in sockpair)
+
+    def test_publish_after_loop_stop(self) -> None:
+        mqttc = client.Client(CallbackAPIVersion.VERSION2, "test_publish_after_loop_stop")
+        mqttc.loop_start()
+        mqttc.loop_stop()
+
+        # Not connected: message is only queued, but must not fail on the closed socketpair.
+        info = mqttc.publish("topic", "payload", qos=1)
+        assert info.rc == MQTTErrorCode.MQTT_ERR_NO_CONN
