@@ -2366,6 +2366,9 @@ class Client:
         self._thread_terminate = True
         if threading.current_thread() != self._thread:
             self._thread.join()
+            # The loop thread is done with the socketpair: release it now instead of
+            # waiting for the garbage collector (loop_start() creates a new one).
+            self._reset_sockets(sockpair_only=True)
 
         return MQTTErrorCode.MQTT_ERR_SUCCESS
 
@@ -3783,10 +3786,12 @@ class Client:
 
         # Write a single byte to sockpairW (connected to sockpairR) to break
         # out of select() if in threaded mode.
-        if self._sockpairW is not None:
+        sockpairW = self._sockpairW  # local copy: loop_stop() may reset it concurrently
+        if sockpairW is not None:
             try:
-                self._sockpairW.send(sockpair_data)
-            except BlockingIOError:
+                sockpairW.send(sockpair_data)
+            except OSError:
+                # BlockingIOError (pipe full) or the pair was closed by loop_stop(): the wake-up is best effort.
                 pass
 
         # If we have an external event loop registered, use that instead

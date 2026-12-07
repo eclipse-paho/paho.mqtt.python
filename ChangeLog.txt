@@ -18,6 +18,7 @@ v2.2.0 - 2026-11-xx
 - Various reinforcement against corrupted or malformed packets (Closes #900, #970, #955, #965, #964, #860)
 - Expose ReasonCode names as documentation said (PR #913)
 - Fix broken `reinitialise()` (Closes #824)
+- Fix file descriptor leak: `loop_stop()` now closes the internal socketpair created by `loop_start()` (Closes #627)
 
 v2.1.0 - 2024-04-29
 ===================
