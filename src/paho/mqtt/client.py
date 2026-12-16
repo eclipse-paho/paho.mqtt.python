@@ -4885,12 +4885,12 @@ class _WebsocketWrapper:
                 # respond to non-binary opcodes, their arrival is not guaranteed because of non-blocking sockets
                 if opcode == _WebsocketWrapper.OPCODE_CONNCLOSE:
                     frame = self._create_frame(
-                        _WebsocketWrapper.OPCODE_CONNCLOSE, payload, 0)
+                        _WebsocketWrapper.OPCODE_CONNCLOSE, payload)
                     self._socket.send(frame)
 
                 if opcode == _WebsocketWrapper.OPCODE_PING:
                     frame = self._create_frame(
-                        _WebsocketWrapper.OPCODE_PONG, payload, 0)
+                        _WebsocketWrapper.OPCODE_PONG, payload)
                     self._socket.send(frame)
 
             # This isn't *proper* handling of continuation frames, but given
