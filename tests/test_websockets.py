@@ -141,3 +141,43 @@ class TestHeaders:
         # Other line order don't matter
         for line in expected_sent:
             assert line in got_lines
+
+
+class TestPartialSend:
+    def test_packet_write_keeps_packet_on_partial_websocket_send(self):
+        """A frame the socket only partly accepts must not be dropped."""
+        import paho.mqtt.client as mqtt
+
+        sent = bytearray()
+
+        class SlowSocket:
+            # Accepts at most 1000 bytes per call, like a full socket buffer.
+            def send(self, data):
+                chunk = bytes(data[:1000])
+                sent.extend(chunk)
+                return len(chunk)
+
+            def close(self):
+                pass
+
+        wrapper = object.__new__(_WebsocketWrapper)
+        wrapper._socket = SlowSocket()
+        wrapper._sendbuffer = bytearray()
+        wrapper._requested_size = 0
+
+        c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        c._sock = wrapper
+
+        big = bytes(5000)
+        small = b"\x01" * 10
+        for data in (big, small):
+            c._out_packet.append(
+                {"command": 0, "mid": 0, "pos": 0, "to_process": len(data), "packet": data}
+            )
+
+        for _ in range(20):
+            c._packet_write()
+
+        # Each payload is sent whole in its own masked frame (4 byte mask)
+        assert len(sent) == (len(big) + 4 + 4) + (len(small) + 2 + 4)
+        assert not c._out_packet
