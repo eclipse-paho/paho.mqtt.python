@@ -3249,7 +3249,10 @@ class Client:
                     # We haven't finished with this packet
                     self._out_packet.appendleft(packet)
             else:
-                break
+                # A partial send (e.g. _WebsocketWrapper._send_impl) returns 0 and
+                # expects the same data to be offered again: keep the packet.
+                self._out_packet.appendleft(packet)
+                return MQTTErrorCode.MQTT_ERR_AGAIN
 
         with self._msgtime_mutex:
             self._last_msg_out = time_func()
