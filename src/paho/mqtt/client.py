@@ -4623,13 +4623,18 @@ class Client:
                 verify_host = False
 
         ssl_sock.settimeout(self._connect_timeout)
-        ssl_sock.do_handshake()
+        try:
+            ssl_sock.do_handshake()
 
-        if verify_host:
-            # TODO: this type error is a true error:
-            # error: Module has no attribute "match_hostname"  [attr-defined]
-            # Python 3.12 no longer have this method.
-            ssl.match_hostname(ssl_sock.getpeercert(), self._host)  # type: ignore
+            if verify_host:
+                # TODO: this type error is a true error:
+                # error: Module has no attribute "match_hostname"  [attr-defined]
+                # Python 3.12 no longer have this method.
+                ssl.match_hostname(ssl_sock.getpeercert(), self._host)  # type: ignore
+        except BaseException:
+            # Don't leave the socket open until it is garbage collected
+            ssl_sock.close()
+            raise
 
         return ssl_sock
 
