@@ -4600,36 +4600,48 @@ class Client:
                 "Impossible condition. _ssl_context should never be None if _ssl is True"
             )
 
-        verify_host = not self._tls_insecure
+        ssl_sock = None
         try:
-            # Try with server_hostname, even it's not supported in certain scenarios
-            ssl_sock = self._ssl_context.wrap_socket(
-                tcp_sock,
-                server_hostname=self._host,
-                do_handshake_on_connect=False,
-            )
-        except ssl.CertificateError:
-            # CertificateError is derived from ValueError
+            verify_host = not self._tls_insecure
+            try:
+                # Try with server_hostname, even it's not supported in certain scenarios
+                ssl_sock = self._ssl_context.wrap_socket(
+                    tcp_sock,
+                    server_hostname=self._host,
+                    do_handshake_on_connect=False,
+                )
+            except ssl.CertificateError:
+                # CertificateError is derived from ValueError
+                raise
+            except ValueError:
+                # Python version requires SNI in order to handle server_hostname, but SNI is not available
+                ssl_sock = self._ssl_context.wrap_socket(
+                    tcp_sock,
+                    do_handshake_on_connect=False,
+                )
+            else:
+                # If SSL context has already checked hostname, then don't need to do it again
+                if getattr(self._ssl_context, 'check_hostname', False):  # type: ignore
+                    verify_host = False
+
+            ssl_sock.settimeout(self._connect_timeout)
+            ssl_sock.do_handshake()
+
+            if verify_host:
+                # TODO: this type error is a true error:
+                # error: Module has no attribute "match_hostname"  [attr-defined]
+                # Python 3.12 no longer have this method.
+                ssl.match_hostname(ssl_sock.getpeercert(), self._host)  # type: ignore
+        except BaseException:
+            # Don't leave the socket open until it is garbage collected
+            try:
+                if ssl_sock is None:
+                    tcp_sock.close()
+                else:
+                    ssl_sock.close()
+            except OSError:
+                pass
             raise
-        except ValueError:
-            # Python version requires SNI in order to handle server_hostname, but SNI is not available
-            ssl_sock = self._ssl_context.wrap_socket(
-                tcp_sock,
-                do_handshake_on_connect=False,
-            )
-        else:
-            # If SSL context has already checked hostname, then don't need to do it again
-            if getattr(self._ssl_context, 'check_hostname', False):  # type: ignore
-                verify_host = False
-
-        ssl_sock.settimeout(self._connect_timeout)
-        ssl_sock.do_handshake()
-
-        if verify_host:
-            # TODO: this type error is a true error:
-            # error: Module has no attribute "match_hostname"  [attr-defined]
-            # Python 3.12 no longer have this method.
-            ssl.match_hostname(ssl_sock.getpeercert(), self._host)  # type: ignore
 
         return ssl_sock
 
