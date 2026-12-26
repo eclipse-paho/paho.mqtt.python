@@ -1,8 +1,10 @@
 import re
+import socket
 import ssl
 import threading
 import time
 import unicodedata
+from unittest.mock import Mock
 
 import pytest
 
@@ -491,6 +493,41 @@ class TestTLSHandshakeFailure:
         finally:
             for ssl_sock in wrapped_sockets:
                 ssl_sock.close()
+
+    def test_socket_closed_when_wrapping_fails(self, monkeypatch) -> None:
+        error = ssl.CertificateError("wrap failed")
+
+        def failing_wrap_socket(self, *args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(ssl.SSLContext, "wrap_socket", failing_wrap_socket)
+
+        mqttc = client.Client(CallbackAPIVersion.VERSION2)
+        mqttc.tls_set()
+        with socket.socket() as tcp_sock:
+            with pytest.raises(ssl.CertificateError) as raised:
+                mqttc._ssl_wrap_socket(tcp_sock)
+
+            assert raised.value is error
+            assert tcp_sock.fileno() == -1
+
+    def test_wrap_error_propagates_when_socket_close_fails(self, monkeypatch) -> None:
+        error = ssl.CertificateError("wrap failed")
+
+        def failing_wrap_socket(self, *args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(ssl.SSLContext, "wrap_socket", failing_wrap_socket)
+        tcp_sock = Mock(spec=socket.socket)
+        tcp_sock.close.side_effect = OSError("close failed")
+
+        mqttc = client.Client(CallbackAPIVersion.VERSION2)
+        mqttc.tls_set()
+        with pytest.raises(ssl.CertificateError) as raised:
+            mqttc._ssl_wrap_socket(tcp_sock)
+
+        assert raised.value is error
+        tcp_sock.close.assert_called_once_with()
 
 
 class TestPublish:
