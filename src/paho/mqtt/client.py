@@ -3749,7 +3749,7 @@ class Client:
             if self._check_clean_session():
                 self._in_messages = collections.OrderedDict()
                 return
-            for m in self._in_messages.values():
+            for m in list(self._in_messages.values()):
                 m.timestamp = 0
                 if m.qos != 2:
                     self._in_messages.pop(m.mid)
