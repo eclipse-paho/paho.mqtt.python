@@ -509,10 +509,25 @@ class MQTTMessageInfo:
         else:
             raise IndexError("index out of range")
 
+    def _check_rc(self) -> None:
+        if self.rc == MQTTErrorCode.MQTT_ERR_QUEUE_SIZE:
+            raise ValueError('Message is not queued due to ERR_QUEUE_SIZE')
+        elif self.rc == MQTTErrorCode.MQTT_ERR_AGAIN:
+            pass
+        elif self.rc > 0:
+            raise RuntimeError(f'Message publish failed: {error_string(self.rc)}')
+
+    def _set_rc(self, rc: MQTTErrorCode) -> None:
+        with self._condition:
+            if not self._published and rc != MQTTErrorCode.MQTT_ERR_SUCCESS and self.rc <= 0:
+                self.rc = rc
+                if rc > 0:
+                    self._condition.notify_all()
+
     def _set_as_published(self) -> None:
         with self._condition:
             self._published = True
-            self._condition.notify()
+            self._condition.notify_all()
 
     def wait_for_publish(self, timeout: float | None = None) -> None:
         """Block until the message associated with this object is published, or
@@ -526,24 +541,16 @@ class MQTTMessageInfo:
         :raises RuntimeError: if the message was not published for another
             reason.
         """
-        if self.rc == MQTT_ERR_QUEUE_SIZE:
-            raise ValueError('Message is not queued due to ERR_QUEUE_SIZE')
-        elif self.rc == MQTT_ERR_AGAIN:
-            pass
-        elif self.rc > 0:
-            raise RuntimeError(f'Message publish failed: {error_string(self.rc)}')
-
         timeout_time = None if timeout is None else time_func() + timeout
         timeout_tenth = None if timeout is None else timeout / 10.
         def timed_out() -> bool:
             return False if timeout_time is None else time_func() > timeout_time
 
         with self._condition:
-            while not self._published and not timed_out():
+            self._check_rc()
+            while not self._published and self.rc <= 0 and not timed_out():
                 self._condition.wait(timeout_tenth)
-
-        if self.rc > 0:
-            raise RuntimeError(f'Message publish failed: {error_string(self.rc)}')
+            self._check_rc()
 
     def is_published(self) -> bool:
         """Returns True if the message associated with this object has been
@@ -559,14 +566,8 @@ class MQTTMessageInfo:
         :raises RuntimeError: if the message was not published for another
             reason.
         """
-        if self.rc == MQTTErrorCode.MQTT_ERR_QUEUE_SIZE:
-            raise ValueError('Message is not queued due to ERR_QUEUE_SIZE')
-        elif self.rc == MQTTErrorCode.MQTT_ERR_AGAIN:
-            pass
-        elif self.rc > 0:
-            raise RuntimeError(f'Message publish failed: {error_string(self.rc)}')
-
         with self._condition:
+            self._check_rc()
             return self._published
 
 
@@ -1559,12 +1560,13 @@ class Client:
 
         # Mark all currently outgoing QoS = 0 packets as lost,
         # or `wait_for_publish()` could hang forever
-        for pkt in self._out_packet:
+        while True:
+            try:
+                pkt = self._out_packet.popleft()
+            except IndexError:
+                break
             if pkt["command"] & 0xF0 == PUBLISH and pkt["qos"] == 0 and pkt["info"] is not None:
-                pkt["info"].rc = MQTT_ERR_CONN_LOST
-                pkt["info"]._set_as_published()
-
-        self._out_packet.clear()
+                pkt["info"]._set_rc(MQTTErrorCode.MQTT_ERR_CONN_LOST)
 
         with self._msgtime_mutex:
             self._last_bytes_received = time_func()
@@ -1776,7 +1778,7 @@ class Client:
             info = MQTTMessageInfo(local_mid)
             rc = self._send_publish(
                 local_mid, topic_bytes, local_payload, qos, retain, False, info, properties)
-            info.rc = rc
+            info._set_rc(rc)
             return info
         else:
             message = MQTTMessage(local_mid, topic_bytes)
@@ -1789,11 +1791,11 @@ class Client:
 
             with self._out_message_mutex:
                 if self._max_queued_messages > 0 and len(self._out_messages) >= self._max_queued_messages:
-                    message.info.rc = MQTTErrorCode.MQTT_ERR_QUEUE_SIZE
+                    message.info._set_rc(MQTTErrorCode.MQTT_ERR_QUEUE_SIZE)
                     return message.info
 
                 if local_mid in self._out_messages:
-                    message.info.rc = MQTTErrorCode.MQTT_ERR_QUEUE_SIZE
+                    message.info._set_rc(MQTTErrorCode.MQTT_ERR_QUEUE_SIZE)
                     return message.info
 
                 self._out_messages[message.mid] = message
@@ -1812,11 +1814,11 @@ class Client:
                         self._inflight_messages -= 1
                         message.state = mqtt_ms_publish
 
-                    message.info.rc = rc
+                    message.info._set_rc(rc)
                     return message.info
                 else:
                     message.state = mqtt_ms_queued
-                    message.info.rc = MQTTErrorCode.MQTT_ERR_SUCCESS
+                    message.info._set_rc(MQTTErrorCode.MQTT_ERR_SUCCESS)
                     return message.info
 
     def username_pw_set(

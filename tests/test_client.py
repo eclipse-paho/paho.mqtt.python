@@ -567,6 +567,207 @@ class TestPublish:
         packet_in = fake_broker.receive_packet(1)
         assert not packet_in  # Check connection is closed
 
+    class _DummySocket:
+        def setblocking(self, flag: bool) -> None:
+            pass
+
+        def send(self, data: bytes) -> int:
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    def test_publish_qos0_reconnect_race_preserves_conn_lost(self) -> None:
+        mqttc = client.Client(
+            CallbackAPIVersion.VERSION2,
+            "test_publish_qos0_reconnect_race",
+        )
+        mqttc._host = "localhost"
+        mqttc._port = 1883
+        mqttc._sock = self._DummySocket()  # type: ignore[assignment]
+        mqttc._create_socket = self._DummySocket  # type: ignore[method-assign,assignment]
+        # Simulate threaded mode (loop_start) so _packet_queue does not invoke loop_write synchronously.
+        mqttc._thread = threading.current_thread()
+
+        orig_send_publish = mqttc._send_publish
+        packet_queued = threading.Event()
+        reconnect_done = threading.Event()
+        reconnect_errors: list[BaseException] = []
+
+        def send_publish_with_race(*args, **kwargs):
+            rc = orig_send_publish(*args, **kwargs)
+            packet_queued.set()
+            assert reconnect_done.wait(timeout=5.0)
+            return rc
+
+        def run_reconnect() -> None:
+            try:
+                assert packet_queued.wait(timeout=5.0)
+                mqttc.reconnect()
+            except BaseException as exc:  # noqa: BLE001
+                reconnect_errors.append(exc)
+            finally:
+                reconnect_done.set()
+
+        mqttc._send_publish = send_publish_with_race  # type: ignore[method-assign]
+
+        reconnect_thread = threading.Thread(target=run_reconnect)
+        reconnect_thread.start()
+        try:
+            info = mqttc.publish("test/topic", "payload", qos=0)
+        finally:
+            reconnect_thread.join(timeout=5.0)
+            mqttc._thread = None
+
+        assert not reconnect_errors
+        assert info.rc == MQTTErrorCode.MQTT_ERR_CONN_LOST
+        assert info._published is False
+        with pytest.raises(RuntimeError):
+            info.wait_for_publish(timeout=1.0)
+        with pytest.raises(RuntimeError):
+            info.is_published()
+
+    def test_publish_qos0_wait_for_publish_wakes_on_reconnect(self) -> None:
+        mqttc = client.Client(
+            CallbackAPIVersion.VERSION2,
+            "test_publish_qos0_wait_wakes",
+        )
+        mqttc._host = "localhost"
+        mqttc._port = 1883
+        mqttc._sock = self._DummySocket()  # type: ignore[assignment]
+        mqttc._create_socket = self._DummySocket  # type: ignore[method-assign,assignment]
+        mqttc._thread = threading.current_thread()
+
+        try:
+            info = mqttc.publish("test/topic", "payload", qos=0)
+            assert info.rc == MQTTErrorCode.MQTT_ERR_SUCCESS
+            assert info.is_published() is False
+
+            in_wait = threading.Event()
+            orig_wait = info._condition.wait
+
+            def tracked_wait(timeout=None) -> bool:
+                in_wait.set()
+                return orig_wait(timeout)
+
+            info._condition.wait = tracked_wait  # type: ignore[method-assign]
+            wait_result: list[BaseException] = []
+
+            def waiter() -> None:
+                try:
+                    info.wait_for_publish(timeout=5.0)
+                except BaseException as exc:  # noqa: BLE001
+                    wait_result.append(exc)
+
+            t = threading.Thread(target=waiter)
+            t.start()
+            assert in_wait.wait(timeout=5.0)
+            mqttc.reconnect()
+            t.join(timeout=2.0)
+
+            assert not t.is_alive()
+            assert len(wait_result) == 1
+            assert isinstance(wait_result[0], RuntimeError)
+            assert info.rc == MQTTErrorCode.MQTT_ERR_CONN_LOST
+            assert info._published is False
+            with pytest.raises(RuntimeError):
+                info.is_published()
+        finally:
+            mqttc._thread = None
+
+    def test_reconnect_drains_concurrently_appended_qos0_packet(self) -> None:
+        mqttc = client.Client(
+            CallbackAPIVersion.VERSION2,
+            "test_reconnect_concurrent_append",
+        )
+        mqttc._host = "localhost"
+        mqttc._port = 1883
+        mqttc._sock = self._DummySocket()  # type: ignore[assignment]
+        mqttc._create_socket = self._DummySocket  # type: ignore[method-assign,assignment]
+        mqttc._thread = threading.current_thread()
+
+        late_info = client.MQTTMessageInfo(2)
+        late_pkt: client._OutPacket = {
+            "command": client.PUBLISH,
+            "mid": 2,
+            "qos": 0,
+            "pos": 0,
+            "to_process": 1,
+            "packet": bytearray(b"\x30"),
+            "info": late_info,
+        }
+        appended = False
+
+        class AppendingInfo(client.MQTTMessageInfo):
+            def _append_late_once(self) -> None:
+                nonlocal appended
+                if not appended:
+                    appended = True
+                    mqttc._out_packet.append(late_pkt)
+
+            def _set_as_published(self) -> None:
+                self._append_late_once()
+                super()._set_as_published()
+
+            def _set_rc(self, rc: MQTTErrorCode) -> None:
+                self._append_late_once()
+                super()._set_rc(rc)
+
+        first_info = AppendingInfo(1)
+        mqttc._out_packet.append({
+            "command": client.PUBLISH,
+            "mid": 1,
+            "qos": 0,
+            "pos": 0,
+            "to_process": 1,
+            "packet": bytearray(b"\x30"),
+            "info": first_info,
+        })
+
+        try:
+            mqttc.reconnect()
+        finally:
+            mqttc._thread = None
+
+        assert appended is True
+        assert first_info.rc == MQTTErrorCode.MQTT_ERR_CONN_LOST
+        assert late_info.rc == MQTTErrorCode.MQTT_ERR_CONN_LOST
+        with pytest.raises(RuntimeError):
+            first_info.wait_for_publish(timeout=1.0)
+        with pytest.raises(RuntimeError):
+            late_info.wait_for_publish(timeout=1.0)
+
+    def test_publish_qos0_error_and_success_info_semantics(self) -> None:
+        mqttc = client.Client(
+            CallbackAPIVersion.VERSION2,
+            "test_publish_qos0_semantics",
+        )
+
+        # Disconnected: MQTT_ERR_NO_CONN
+        info_no_conn = mqttc.publish("test/topic", "payload", qos=0)
+        assert info_no_conn.rc == MQTTErrorCode.MQTT_ERR_NO_CONN
+        with pytest.raises(RuntimeError):
+            info_no_conn.wait_for_publish(timeout=1.0)
+        with pytest.raises(RuntimeError):
+            info_no_conn.is_published()
+
+        # Queue full on QoS 1: MQTT_ERR_QUEUE_SIZE raises ValueError
+        mqttc.max_queued_messages_set(1)
+        _ = mqttc.publish("test/topic", "queued", qos=1)
+        info_full = mqttc.publish("test/topic", "overflow", qos=1)
+        assert info_full.rc == MQTTErrorCode.MQTT_ERR_QUEUE_SIZE
+        with pytest.raises(ValueError):
+            info_full.wait_for_publish(timeout=1.0)
+        with pytest.raises(ValueError):
+            info_full.is_published()
+
+        # Connected QoS 0: normal write succeeds
+        mqttc._sock = self._DummySocket()  # type: ignore[assignment]
+        info_ok = mqttc.publish("test/topic", "payload", qos=0)
+        assert info_ok.rc == MQTTErrorCode.MQTT_ERR_SUCCESS
+        assert info_ok.is_published() is True
+        info_ok.wait_for_publish(timeout=1.0)
+
 
 class TestMalformedPacket:
     def test_malformed_publish(self, fake_broker: FakeBroker) -> None:
