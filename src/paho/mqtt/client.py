@@ -2089,12 +2089,17 @@ class Client:
         Use `socket()` to obtain the client socket to call select() or equivalent
         on.
 
+        :param int max_packets: The maximum number of packets to process in this
+            call. It returns earlier when no complete packet is available. The
+            limit is raised to the number of QoS > 0 messages in flight if that
+            is higher.
+
         Do not use if you are using `loop_start()` or `loop_forever()`."""
         if self._sock is None:
             return MQTTErrorCode.MQTT_ERR_NO_CONN
 
-        max_packets = len(self._out_messages) + len(self._in_messages)
-        max_packets = max(max_packets, 1)
+        in_flight = len(self._out_messages) + len(self._in_messages)
+        max_packets = max(max_packets, in_flight, 1)
 
         for _ in range(max_packets):
             if self._sock is None:

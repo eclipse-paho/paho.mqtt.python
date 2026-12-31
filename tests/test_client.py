@@ -1,4 +1,5 @@
 import re
+import select
 import threading
 import time
 import unicodedata
@@ -1339,4 +1340,47 @@ class TestLargeDownload:
             publish_received.wait(timeout=5)
         finally:
             mqttc.loop_stop()
+            fake_broker.finish()
+
+
+class TestLoopRead:
+    @pytest.mark.parametrize("args,expected", [
+        ((), 1),
+        ((0,), 1),
+        ((3,), 3),
+        ((10,), 5),
+    ])
+    def test_max_packets(self, fake_broker, args, expected):
+        """loop_read() handles up to max_packets of the available packets."""
+        payloads = [b"message-%d" % i for i in range(5)]
+        received = []
+
+        mqttc = client.Client(
+            CallbackAPIVersion.VERSION2,
+            "loop-read-max-packets",
+            transport=fake_broker.transport,
+        )
+        mqttc.on_message = lambda _client, _userdata, msg: received.append(msg.payload)
+
+        try:
+            mqttc.connect("localhost", fake_broker.port)
+            fake_broker.start()
+            fake_broker.expect_packet(
+                "connect", paho_test.gen_connect("loop-read-max-packets", keepalive=60))
+
+            # One send, so all packets are available together
+            packets = paho_test.gen_connack(rc=0) + b"".join(
+                paho_test.gen_publish("topic", 0, payload) for payload in payloads)
+            assert fake_broker.send_packet(packets) == len(packets)
+
+            readable, _, _ = select.select([mqttc.socket()], [], [], 5)
+            assert readable
+            assert mqttc.loop_read() == MQTTErrorCode.MQTT_ERR_SUCCESS
+            assert mqttc.is_connected()
+            assert received == []
+
+            assert mqttc.loop_read(*args) == MQTTErrorCode.MQTT_ERR_SUCCESS
+            assert received == payloads[:expected]
+        finally:
+            mqttc.disconnect()
             fake_broker.finish()
